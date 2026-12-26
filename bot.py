@@ -7,6 +7,7 @@ from telegram import (
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
+    CallbackQueryHandler,
     MessageHandler,
     ContextTypes,
     filters,
@@ -17,6 +18,12 @@ import random
 import glob
 import os.path
 import datetime
+import sqlite3
+import time
+import asyncio
+from urllib.request import Request, urlopen
+import json
+import logging
 
 # 从 Railway / 环境变量读取 Token（不要写死）
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -44,6 +51,174 @@ AD_TEXT = os.getenv(
 # ===== Channel Ads Config =====
 CHANNEL_ID = -1003521365611  # ⚠️ 换成你的频道ID
 IMAGE_DIR = "images"  # 本地图片文件夹，每次随机选一张
+
+BOT_USERNAME = os.getenv("BOT_USERNAME", "nexbitsafebot").lstrip("@")
+AUTO_TRADING_URL = f"https://t.me/{BOT_USERNAME}?start=auto"
+DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "xwallet_bot.sqlite3"))
+MARKET_API_BASE = os.getenv("MARKET_API_BASE", "https://api.binance.com")
+ALERT_INTERVAL_SECONDS = max(15, int(os.getenv("ALERT_INTERVAL_SECONDS", "30")))
+ALERT_SYMBOLS = {
+    "BTC": "BTCUSDT", "ETH": "ETHUSDT", "DOGE": "DOGEUSDT",
+    "SOL": "SOLUSDT", "BNB": "BNBUSDT", "XRP": "XRPUSDT",
+    "TRX": "TRXUSDT", "USDC": "USDCUSDT"
+}
+
+def init_storage():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS price_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            target REAL NOT NULL,
+            created_at INTEGER NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS user_auto_settings (
+            user_id INTEGER PRIMARY KEY,
+            auto_enabled INTEGER NOT NULL DEFAULT 0,
+            buy_symbol TEXT,
+            buy_price REAL,
+            buy_amount REAL,
+            sell_symbol TEXT,
+            sell_price REAL,
+            sell_amount REAL
+        )""")
+
+async def fetch_market_price(symbol):
+    pair = ALERT_SYMBOLS[symbol]
+    url = f"{MARKET_API_BASE}/api/v3/ticker/price?symbol={pair}"
+    def _get():
+        req = Request(url, headers={"User-Agent": "XWalletTelegramBot/1.0"})
+        with urlopen(req, timeout=10) as response:
+            return json.loads(response.read().decode("utf-8"))
+    data = await asyncio.to_thread(_get)
+    return float(data["price"])
+
+def personal_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💰 My Assets", callback_data="personal:assets"),
+         InlineKeyboardButton("📜 Trade History", callback_data="personal:history")],
+        [InlineKeyboardButton("⚙️ Trading Settings", callback_data="personal:settings")],
+        [InlineKeyboardButton("📈 Buy Strategy", callback_data="personal:buy"),
+         InlineKeyboardButton("📉 Sell Strategy", callback_data="personal:sell")],
+        [InlineKeyboardButton("🤖 Auto Trading", callback_data="personal:auto")]
+    ])
+
+async def personal_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    uid = query.from_user.id
+    action = query.data.split(":", 1)[1]
+    if action == "assets":
+        msg = ("💰 *My Assets*\n\n"
+               "This section will display your live X-WALLET balances and portfolio after secure account binding is connected.\n"
+               "Account binding/API connection is not yet configured. No account data is being guessed.")
+    elif action == "history":
+        msg = ("📜 *Trade History*\n\n"
+               "This section will display your X-WALLET buy/sell orders after secure account binding and authenticated history API are connected.")
+    elif action == "settings":
+        msg = ("⚙️ *Trading Settings*\n\n"
+               "Available controls: alert commands /alert, /alerts, /delalert.\n"
+               "Live strategy execution remains disabled until the X-WALLET backend provides authenticated trading endpoints.")
+    elif action == "buy":
+        msg = ("📈 *Buy Strategy*\n\n"
+               "Price alerts are available now: `/alert BTC below 90000`.\n"
+               "Automated order execution is not enabled in this build.")
+    elif action == "sell":
+        msg = ("📉 *Sell Strategy*\n\n"
+               "Price alerts are available now: `/alert BTC above 100000`.\n"
+               "Automated order execution is not enabled in this build.")
+    else:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("INSERT OR IGNORE INTO user_auto_settings(user_id,auto_enabled) VALUES(?,0)", (uid,))
+            row = conn.execute("SELECT auto_enabled FROM user_auto_settings WHERE user_id=?", (uid,)).fetchone()
+            current = int(row[0]) if row else 0
+        msg = ("🤖 *Auto Trading Status*\n\n"
+               f"Preference switch: {'ON' if current else 'OFF'}\n"
+               "⚠️ This switch records your preference only. Real automatic orders are NOT enabled until authenticated X-WALLET backend trading APIs and account binding are implemented.")
+    await query.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN, reply_markup=personal_menu())
+
+async def alert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args
+    if len(args) != 3 or args[0].upper() not in ALERT_SYMBOLS or args[1].lower() not in ("above", "below"):
+        await update.effective_message.reply_text(
+            "🔔 Price Alert\n\n"
+            "Usage: /alert BTC above 100000\n"
+            "Or: /alert ETH below 2500\n\n"
+            "Supported: BTC, ETH, DOGE, SOL, BNB, XRP, TRX, USDC.\n"
+            "Prices are checked against Binance public spot prices."
+        )
+        return
+    try:
+        target = float(args[2])
+        if target <= 0:
+            raise ValueError
+        # Validate the market symbol is currently retrievable before saving.
+        current = await fetch_market_price(args[0].upper())
+    except Exception:
+        await update.effective_message.reply_text("⚠️ Could not validate the price/symbol right now. Please try again.")
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            "INSERT INTO price_alerts(user_id,symbol,direction,target,created_at,active) VALUES(?,?,?,?,?,1)",
+            (update.effective_user.id, args[0].upper(), args[1].lower(), target, int(time.time()))
+        )
+        alert_id = cur.lastrowid
+    await update.effective_message.reply_text(
+        f"✅ Alert #{alert_id} saved.\n{args[0].upper()} is currently ${current:,.6f}.\n"
+        f"You will be notified when price moves {args[1].lower()} ${target:,.6f}."
+    )
+
+async def alerts_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id,symbol,direction,target FROM price_alerts WHERE user_id=? AND active=1 ORDER BY id DESC",
+            (update.effective_user.id,)
+        ).fetchall()
+    if not rows:
+        await update.effective_message.reply_text("You have no active alerts. Example: /alert BTC above 100000")
+        return
+    lines = ["🔔 Your active price alerts:"]
+    lines.extend([f"#{r[0]} — {r[1]} {r[2]} ${r[3]:,.6f}" for r in rows])
+    lines.append("\nDelete with /delalert ID")
+    await update.effective_message.reply_text("\n".join(lines))
+
+async def delalert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.effective_message.reply_text("Usage: /delalert ID")
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            "UPDATE price_alerts SET active=0 WHERE id=? AND user_id=? AND active=1",
+            (int(context.args[0]), update.effective_user.id)
+        )
+    await update.effective_message.reply_text("🗑️ Alert deleted." if cur.rowcount else "Alert not found.")
+
+async def check_price_alerts(context: ContextTypes.DEFAULT_TYPE):
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT id,user_id,symbol,direction,target FROM price_alerts WHERE active=1"
+        ).fetchall()
+    if not rows:
+        return
+    cache = {}
+    for alert_id, uid, symbol, direction, target in rows:
+        try:
+            if symbol not in cache:
+                cache[symbol] = await fetch_market_price(symbol)
+            price = cache[symbol]
+            hit = price >= target if direction == "above" else price <= target
+            if hit:
+                await context.bot.send_message(
+                    chat_id=uid,
+                    text=(f"🔔 X-WALLET PRICE ALERT\n\n{symbol}: ${price:,.6f}\n"
+                          f"Your target: {direction} ${target:,.6f}\nAlert #{alert_id} has triggered.")
+                )
+                with sqlite3.connect(DB_PATH) as conn:
+                    conn.execute("UPDATE price_alerts SET active=0 WHERE id=?", (alert_id,))
+        except Exception as exc:
+            logging.warning("Price alert %s check failed: %s", alert_id, exc)
 
 # ===== 广告图文配对（17张图 × 17段文案，按天轮换）=====
 AD_PAIRS = [
@@ -137,70 +312,81 @@ AD_PAIRS = [
 
 # /start：自动发送欢迎 + 底部键盘
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Channel deep link: https://t.me/<bot>?start=auto
-    # This opens the private bot chat; personal account features require
-    # secure X-WALLET account binding and backend API integration.
     if context.args and context.args[0].lower() == "auto":
-        await update.message.reply_text(
-            "🤖 *X-WALLET AUTO TRADING*\\n\\n"
-            "Welcome to the personal trading entry.\\n"
-            "To view assets, trade history, or manage automated strategies, "
-            "your Telegram account must first be securely linked to your X-WALLET account.\\n\\n"
-            "⚠️ Account binding and live order execution are not enabled in this bot build yet. "
-            "No trades will be placed from this entry.\\n\\n"
-            "Please use the X-WALLET website to sign in and follow the official account-linking flow when available.",
-            parse_mode="Markdown"
+        await update.effective_message.reply_text(
+            "🤖 *X-WALLET AUTO TRADING CENTER*\n\n"
+            "Choose a personal service below.\n"
+            "For your privacy, these controls are available only in this private chat.\n\n"
+            "Use /help to see price-alert commands.",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=personal_menu()
         )
         return
 
     keyboard = [
-        [
-            KeyboardButton("🚀 TRADE NOW"),
-            KeyboardButton("🆘 SUPPORT"),
-        ]
+        [KeyboardButton("🚀 TRADE NOW"), KeyboardButton("🆘 SUPPORT")],
+        [KeyboardButton("📊 MARKET"), KeyboardButton("🔔 PRICE ALERTS")],
+        [KeyboardButton("🤖 AUTO TRADING")]
     ]
-
     reply_markup = ReplyKeyboardMarkup(
-        keyboard=keyboard,
-        resize_keyboard=True,
-        one_time_keyboard=False,
-        input_field_placeholder="Choose an option"
+        keyboard, resize_keyboard=True, one_time_keyboard=False,
+        input_field_placeholder="Choose an X-WALLET service"
     )
-
-    await update.message.reply_text(
-        "👋 Welcome to *X-Wallet*\n\n"
-        "🔐 Secure non-custodial crypto wallet\n"
-        "📊 Real-time market data & tools\n"
-        "⚡ Fast, reliable, and safe\n\n"
-        "👇 Choose an option below:",
+    await update.effective_message.reply_text(
+        "👋 Welcome to *X-WALLET*\n\n"
+        "🔐 Your crypto wallet and trading platform\n"
+        "📊 Market data, price alerts and trading tools\n"
+        "⚡ X-WALLET support and services\n\n"
+        "👇 Choose a service below or use /help.",
         reply_markup=reply_markup,
         parse_mode="Markdown"
     )
 
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "*X-WALLET BOT COMMANDS*\n\n"
+        "/snapshot — Current market snapshot\n"
+        "/alert BTC above 100000 — Create a price alert\n"
+        "/alerts — View your active alerts\n"
+        "/delalert ID — Delete an alert\n"
+        "/help — Show this help\n\n"
+        "Price alerts use Binance public spot prices. Alerts are checked automatically while the bot is running.",
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+async def snapshot_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lines = ["📊 *X-WALLET Market Snapshot*\n"]
+    for coin in ["BTC", "ETH", "DOGE", "SOL", "BNB", "XRP", "TRX", "USDC"]:
+        try:
+            price = await fetch_market_price(coin)
+            lines.append(f"{coin}: ${price:,.6f}")
+        except Exception:
+            lines.append(f"{coin}: temporarily unavailable")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+
 
 # 处理按钮点击
 async def handle_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # 有些 update 没有 message（例如按钮点击 / 系统事件）
     if not update.message:
         return
-
     text = update.message.text
-
-
     if text == "🚀 TRADE NOW":
-        await update.message.reply_text(
-            f"🚀 Opening X-Wallet:\n{TRADE_URL}"
-        )
-
+        await update.message.reply_text(f"🚀 Opening X-WALLET:\n{TRADE_URL}")
     elif text == "🆘 SUPPORT":
+        await update.message.reply_text(f"🆘 Support contact:\n{SUPPORT_CONTACT}")
+    elif text == "📊 MARKET":
+        await snapshot_command(update, context)
+    elif text == "🔔 PRICE ALERTS":
+        await alerts_command(update, context)
+    elif text == "🤖 AUTO TRADING":
         await update.message.reply_text(
-            f"🆘 Support contact:\n{SUPPORT_CONTACT}"
+            "🤖 *X-WALLET AUTO TRADING CENTER*",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=personal_menu()
         )
-
     else:
-        await update.message.reply_text(
-            "Please use the buttons below 👇"
-        )
+        await update.message.reply_text("Please choose an option from the X-WALLET menu.")
+
 
 async def send_daily_channel_ad(context: ContextTypes.DEFAULT_TYPE):
     # 按日期轮换图文配对（每天换一张，17天一轮）
@@ -244,8 +430,22 @@ def main():
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
+    init_storage()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("snapshot", snapshot_command))
+    app.add_handler(CommandHandler("alert", alert_command))
+    app.add_handler(CommandHandler("alerts", alerts_command))
+    app.add_handler(CommandHandler("delalert", delalert_command))
+    app.add_handler(CallbackQueryHandler(personal_menu_callback, pattern=r"^personal:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_buttons))
+
+    app.job_queue.run_repeating(
+        check_price_alerts,
+        interval=ALERT_INTERVAL_SECONDS,
+        first=15,
+        name="personal-price-alerts"
+    )
 
     # ===== Daily Channel Ad (Once Per Day) =====
     app.job_queue.run_repeating(
